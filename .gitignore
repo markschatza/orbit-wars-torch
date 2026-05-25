@@ -2,6 +2,8 @@
 dev/
 results/
 data/
+remote_sync/
+scratch/
 .checkpoints/
 notebooks/
 artifacts/

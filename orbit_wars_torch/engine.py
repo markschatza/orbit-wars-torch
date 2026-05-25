@@ -103,6 +103,7 @@ class TorchEngineConfig:
     episode_steps: int = 500
     ship_speed: float = 6.0
     comet_speed: float = 4.0
+    comet_pool_threshold: int = 8
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
     dtype: torch.dtype = torch.float32
 
@@ -126,7 +127,7 @@ class TorchOrbitWarsEnv:
         self._step_count_cpu: list[int] = [0] * self.B
         self._rewards_cpu: list[list[int]] = [[0] * cfg.num_agents for _ in range(self.B)]
         self._comet_pool: concurrent.futures.ProcessPoolExecutor | None = None
-        self._comet_pool_threshold = 8
+        self._comet_pool_threshold = cfg.comet_pool_threshold
         self._alloc_state()
 
     # State allocation ------------------------------------------------
@@ -182,8 +183,6 @@ class TorchOrbitWarsEnv:
             raise ValueError(f"expected {self.B} seeds, got {len(seeds)}")
         for env_idx, seed in enumerate(seeds):
             self._reset_one(env_idx, int(seed))
-        empty = [[[] for _ in range(self.B)] for _ in range(self.cfg.num_agents)]
-        self.step_players(empty)
 
     def _reset_one(self, env_idx: int, seed: int) -> None:
         rng = random.Random(seed)
@@ -299,6 +298,7 @@ class TorchOrbitWarsEnv:
             return
 
         self._phase_a_expire_pre_launch()
+        active_before_step = ~self.done
         self._phase_b_spawn_comets()
         self._phase_c_fleet_launch(actions_per_player)
         self._phase_d_production()
@@ -311,7 +311,58 @@ class TorchOrbitWarsEnv:
         self._phase_i_combat(combat_planet, combat_fleet)
         self._phase_j_terminate_and_score()
 
-        self.step_count.add_((~self.done).long())
+        self.step_count.add_(active_before_step.long())
+        self._refresh_cpu_mirrors()
+
+    def step_tensor_actions(self, actions_per_player: list[dict[str, torch.Tensor] | None]) -> None:
+        """Advance one tick with tensor-native action batches.
+
+        Each non-empty action dict must contain `env_index`, `source_slot`, `source_id`,
+        `angle`, and `ships` tensors. The player id is the action dict position in
+        `actions_per_player`.
+        """
+
+        if len(actions_per_player) != self.cfg.num_agents:
+            raise ValueError(
+                f"expected {self.cfg.num_agents} action batches, got {len(actions_per_player)}"
+            )
+        if all(batch is None or int(batch["env_index"].numel()) == 0 for batch in actions_per_player):
+            if all(self._done_cpu):
+                return
+            self._phase_a_expire_pre_launch()
+            active_before_step = ~self.done
+            self._phase_b_spawn_comets()
+            self._phase_d_production()
+            planet_new_x, planet_new_y, planet_path_check = self._phase_e_planet_paths()
+            combat_planet, combat_fleet = self._phase_f_fleet_movement(
+                planet_new_x, planet_new_y, planet_path_check
+            )
+            self._phase_g_apply_planet_movement(planet_new_x, planet_new_y)
+            self._phase_h_expire_mid_step()
+            self._phase_i_combat(combat_planet, combat_fleet)
+            self._phase_j_terminate_and_score()
+            self.step_count.add_(active_before_step.long())
+            self._refresh_cpu_mirrors()
+            return
+
+        if all(self._done_cpu):
+            return
+
+        self._phase_a_expire_pre_launch()
+        active_before_step = ~self.done
+        self._phase_b_spawn_comets()
+        self._phase_c_fleet_launch_tensor(actions_per_player)
+        self._phase_d_production()
+        planet_new_x, planet_new_y, planet_path_check = self._phase_e_planet_paths()
+        combat_planet, combat_fleet = self._phase_f_fleet_movement(
+            planet_new_x, planet_new_y, planet_path_check
+        )
+        self._phase_g_apply_planet_movement(planet_new_x, planet_new_y)
+        self._phase_h_expire_mid_step()
+        self._phase_i_combat(combat_planet, combat_fleet)
+        self._phase_j_terminate_and_score()
+
+        self.step_count.add_(active_before_step.long())
         self._refresh_cpu_mirrors()
 
     # Phase A: expire comets whose path_index already exceeds length ---
@@ -387,7 +438,8 @@ class TorchOrbitWarsEnv:
         self.comet_group_alive[env_idx, group_slot] = True
         self.comet_group_path_idx[env_idx, group_slot] = -1
 
-        next_pid = int(self.next_planet_id[env_idx].item())
+        live_ids = self.planet_id[env_idx][self.planet_alive[env_idx]]
+        next_pid = int(live_ids.max().item()) + 1 if live_ids.numel() else 0
         next_slot = int(self.next_planet_slot[env_idx].item())
         if next_slot + self.Q > self.P:
             raise RuntimeError(
@@ -594,6 +646,138 @@ class TorchOrbitWarsEnv:
             self.next_fleet_id.copy_(
                 torch.tensor(next_fleet_id_cpu, dtype=torch.int64, device=device)
             )
+
+    def _phase_c_fleet_launch_tensor(
+        self,
+        actions_per_player: list[dict[str, torch.Tensor] | None],
+    ) -> None:
+        envs_parts: list[torch.Tensor] = []
+        source_slots_parts: list[torch.Tensor] = []
+        source_ids_parts: list[torch.Tensor] = []
+        angles_parts: list[torch.Tensor] = []
+        ships_parts: list[torch.Tensor] = []
+        players_parts: list[torch.Tensor] = []
+
+        for player, batch in enumerate(actions_per_player):
+            if batch is None or int(batch["env_index"].numel()) == 0:
+                continue
+            env_index = batch["env_index"].to(device=self.device, dtype=torch.long)
+            envs_parts.append(env_index)
+            source_slots_parts.append(batch["source_slot"].to(device=self.device, dtype=torch.long))
+            source_ids_parts.append(batch["source_id"].to(device=self.device, dtype=torch.long))
+            angles_parts.append(batch["angle"].to(device=self.device, dtype=self.dtype))
+            ships_parts.append(batch["ships"].to(device=self.device, dtype=torch.long))
+            players_parts.append(torch.full_like(env_index, player))
+
+        if not envs_parts:
+            return
+
+        env_idx = torch.cat(envs_parts)
+        source_slot = torch.cat(source_slots_parts)
+        source_id = torch.cat(source_ids_parts)
+        angle = torch.cat(angles_parts)
+        ships = torch.cat(ships_parts)
+        player = torch.cat(players_parts)
+
+        in_bounds = (
+            (env_idx >= 0)
+            & (env_idx < self.B)
+            & (source_slot >= 0)
+            & (source_slot < self.P)
+            & (ships > 0)
+            & ~self.done[env_idx.clamp(0, self.B - 1)]
+        )
+        if not bool(in_bounds.any()):
+            return
+
+        env_idx = env_idx[in_bounds]
+        source_slot = source_slot[in_bounds]
+        source_id = source_id[in_bounds]
+        angle = angle[in_bounds]
+        ships = ships[in_bounds]
+        player = player[in_bounds]
+
+        cur_owner = self.planet_owner[env_idx, source_slot]
+        cur_alive = self.planet_alive[env_idx, source_slot]
+        cur_id = self.planet_id[env_idx, source_slot]
+        cur_ships = self.planet_ships[env_idx, source_slot]
+        valid = (
+            cur_alive
+            & (cur_owner == player)
+            & (cur_id == source_id)
+            & (ships > 0)
+            & (ships <= cur_ships)
+        )
+        if not bool(valid.any()):
+            return
+
+        env_idx = env_idx[valid]
+        source_slot = source_slot[valid]
+        source_id = source_id[valid]
+        angle = angle[valid]
+        ships = ships[valid]
+        player = player[valid]
+
+        order = torch.argsort(env_idx)
+        env_idx = env_idx[order]
+        source_slot = source_slot[order]
+        source_id = source_id[order]
+        angle = angle[order]
+        ships = ships[order]
+        player = player[order]
+
+        counts = torch.bincount(env_idx, minlength=self.B)
+        start = torch.cumsum(counts, dim=0) - counts
+        action_rank = torch.arange(env_idx.numel(), device=self.device) - start[env_idx]
+
+        free = ~self.fleet_alive
+        free_rank = torch.cumsum(free.to(torch.long), dim=1) - 1
+        slot_idx = torch.arange(self.F, device=self.device).view(1, self.F).expand(self.B, self.F)
+        rank_idx = torch.where(free, free_rank, torch.full_like(free_rank, self.F))
+        slot_by_rank = torch.full((self.B, self.F + 1), -1, dtype=torch.long, device=self.device)
+        slot_by_rank.scatter_(1, rank_idx, torch.where(free, slot_idx, torch.full_like(slot_idx, -1)))
+
+        fleet_slot = slot_by_rank[env_idx, action_rank.clamp(max=self.F)]
+        if bool((fleet_slot < 0).any()):
+            self._grow_fleet_buffer()
+            self._phase_c_fleet_launch_tensor(actions_per_player)
+            return
+
+        debit = torch.zeros((self.B, self.P), dtype=torch.long, device=self.device)
+        debit.index_put_((env_idx, source_slot), ships, accumulate=True)
+        enough_after_debit = debit[env_idx, source_slot] <= self.planet_ships[env_idx, source_slot]
+        if not bool(enough_after_debit.all()):
+            keep = enough_after_debit
+            if not bool(keep.any()):
+                return
+            env_idx = env_idx[keep]
+            source_slot = source_slot[keep]
+            source_id = source_id[keep]
+            angle = angle[keep]
+            ships = ships[keep]
+            player = player[keep]
+            fleet_slot = fleet_slot[keep]
+            action_rank = action_rank[keep]
+            counts = torch.bincount(env_idx, minlength=self.B)
+            debit.zero_()
+            debit.index_put_((env_idx, source_slot), ships, accumulate=True)
+
+        self.planet_ships.sub_(debit)
+
+        radius = self.planet_radius[env_idx, source_slot]
+        start_x = self.planet_x[env_idx, source_slot] + torch.cos(angle) * (radius + 0.1)
+        start_y = self.planet_y[env_idx, source_slot] + torch.sin(angle) * (radius + 0.1)
+        fleet_id = self.next_fleet_id[env_idx] + action_rank
+
+        self.fleet_owner[env_idx, fleet_slot] = player
+        self.fleet_id[env_idx, fleet_slot] = fleet_id
+        self.fleet_x[env_idx, fleet_slot] = start_x
+        self.fleet_y[env_idx, fleet_slot] = start_y
+        self.fleet_angle[env_idx, fleet_slot] = angle
+        self.fleet_ships[env_idx, fleet_slot] = ships
+        self.fleet_from_pid[env_idx, fleet_slot] = source_id
+        self.fleet_alive[env_idx, fleet_slot] = True
+        self.next_fleet_id.add_(counts)
 
     def _grow_fleet_buffer(self) -> None:
         new_F = self.F * 2
@@ -802,6 +986,30 @@ class TorchOrbitWarsEnv:
         self.planet_alive = self.planet_alive & (kill_count == 0)
         self.comet_group_alive = self.comet_group_alive & ~group_mask
 
+        kill_q_cpu = kill_q.detach().cpu().tolist()
+        slot_cpu = slots.detach().cpu().tolist()
+        planet_ids_cpu = self.planet_id.detach().cpu().tolist()
+        for env_idx, env_mask in enumerate(kill_q_cpu):
+            expired_ids: set[int] = set()
+            for group_idx, quad_mask in enumerate(env_mask):
+                for quad_idx, expired in enumerate(quad_mask):
+                    if not expired:
+                        continue
+                    slot_idx = int(slot_cpu[env_idx][group_idx][quad_idx])
+                    if slot_idx < 0:
+                        continue
+                    expired_ids.add(int(planet_ids_cpu[env_idx][slot_idx]))
+            if not expired_ids:
+                continue
+            self._initial_planets_cpu[env_idx] = [
+                row for row in self._initial_planets_cpu[env_idx] if int(row[0]) not in expired_ids
+            ]
+            self._comet_groups_cpu[env_idx] = [
+                group
+                for group in self._comet_groups_cpu[env_idx]
+                if not expired_ids.intersection(group["planet_ids"])
+            ]
+
     # Phase I: combat resolution --------------------------------------
     def _phase_i_combat(
         self,
@@ -859,8 +1067,7 @@ class TorchOrbitWarsEnv:
 
     # Phase J: termination check + scoring ----------------------------
     def _phase_j_terminate_and_score(self) -> None:
-        new_step = self.step_count + (~self.done).long()
-        max_steps_done = new_step >= (self.cfg.episode_steps - 2)
+        max_steps_done = self.step_count >= (self.cfg.episode_steps - 2)
 
         owners_planet = torch.where(
             self.planet_alive,

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbit-wars-torch"
+version = "0.1.0"
+description = "GPU-native batched PyTorch engine and training harnesses for Kaggle Orbit Wars."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "kaggle-environments",
+    "pandas",
+    "pyarrow",
+    "torch",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+include = ["orbit_wars_torch*", "example*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
